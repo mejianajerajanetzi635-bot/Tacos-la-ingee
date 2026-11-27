@@ -1,0 +1,93 @@
+// Dia 4: pruebas en Solana Playground (devnet). pg, web3 y BN ya existen.
+const programa = pg.program;
+const admin = pg.wallet.publicKey;
+const systemProgram = web3.SystemProgram.programId;
+
+const pda = (semillas: any[]) =>
+  web3.PublicKey.findProgramAddressSync(semillas, programa.programId)[0];
+const u64 = (n: any) => n.toArrayLike(Buffer, "le", 8);
+
+const tienda = pda([Buffer.from("tienda"), admin.toBuffer()]);
+
+function revisar(condicion: boolean, mensaje: string) {
+  if (!condicion) throw new Error("FALLO: " + mensaje);
+  console.log("OK: " + mensaje);
+}
+
+async function debeFallar(accion: () => Promise<any>, codigo: string) {
+  try {
+    await accion();
+  } catch (e: any) {
+    const detalle = String(e) + JSON.stringify(e.logs || []);
+    revisar(detalle.includes(codigo), "rechazado con " + codigo);
+    return;
+  }
+  throw new Error("FALLO: se esperaba el error " + codigo);
+}
+
+// Crear tienda (solo la primera vez)
+if (!(await programa.account.tienda.fetchNullable(tienda))) {
+  await programa.methods
+    .crearTienda("Tacos La Inge")
+    .accounts({ tienda, admin, systemProgram })
+    .rpc();
+}
+
+// Registrar producto con 10 existencias
+const id = (await programa.account.tienda.fetch(tienda)).totalProductos;
+const producto = pda([Buffer.from("producto"), tienda.toBuffer(), u64(id)]);
+await programa.methods
+  .registrarProducto("Taco al pastor", new BN(200_000), new BN(10))
+  .accounts({ tienda, producto, admin, systemProgram })
+  .rpc();
+
+async function vender(cantidad: number, vendedor?: any) {
+  const folio = (await programa.account.tienda.fetch(tienda)).totalVentas;
+  const venta = pda([Buffer.from("venta"), tienda.toBuffer(), u64(folio)]);
+  const llamada = programa.methods.registrarVenta(new BN(cantidad)).accounts({
+    tienda,
+    producto,
+    venta,
+    vendedor: vendedor ? vendedor.publicKey : admin,
+    systemProgram,
+  });
+  await (vendedor ? llamada.signers([vendedor]) : llamada).rpc();
+  return programa.account.venta.fetch(venta);
+}
+
+const stock = async () =>
+  (await programa.account.producto.fetch(producto)).existencias.toNumber();
+
+// 1. Venta valida
+const venta = await vender(3);
+revisar(venta.total.toNumber() === 600_000, "importe correcto");
+revisar((await stock()) === 7, "inventario descontado (7)");
+
+// 2. Existencias insuficientes
+await debeFallar(() => vender(100), "ExistenciasInsuficientes");
+revisar((await stock()) === 7, "inventario sin cambios");
+
+// 3. Operacion no autorizada
+const intruso = web3.Keypair.generate();
+await web3.sendAndConfirmTransaction(
+  pg.connection,
+  new web3.Transaction().add(
+    web3.SystemProgram.transfer({
+      fromPubkey: admin,
+      toPubkey: intruso.publicKey,
+      lamports: 0.01 * web3.LAMPORTS_PER_SOL,
+    })
+  ),
+  [pg.wallet.keypair]
+);
+await debeFallar(() => vender(1, intruso), "NoAutorizado");
+revisar((await stock()) === 7, "inventario sin cambios");
+
+// 4. Reabastecimiento
+await programa.methods
+  .reabastecer(new BN(5))
+  .accounts({ tienda, producto, admin })
+  .rpc();
+revisar((await stock()) === 12, "reabastecido (12)");
+
+console.log("Todas las pruebas pasaron. Program ID:", programa.programId.toBase58());

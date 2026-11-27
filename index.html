@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tacos La Inge</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:720px;margin:auto;padding:16px;background:#fffaf2;color:#2b1d12}
+  h1{color:#b4400a} section{background:#fff;border:1px solid #ecd9c2;border-radius:10px;padding:14px;margin:14px 0}
+  input,button{font:inherit;padding:8px;margin:4px 0;border-radius:6px;border:1px solid #ccb89f}
+  button{background:#b4400a;color:#fff;border:0;cursor:pointer}
+  table{width:100%;border-collapse:collapse} td,th{border-bottom:1px solid #eee;padding:6px;text-align:left}
+  td input{width:60px} #estado{white-space:pre-wrap;word-break:break-word}
+</style>
+</head>
+<body>
+<h1>🌮 Tacos La Inge</h1>
+<section>
+  <input id="programa" placeholder="Program ID" size="46"><br>
+  <button id="conectar">Conectar Phantom (devnet)</button><br>
+  <input id="dueno" placeholder="Wallet del dueño (solo cajeros)" size="46">
+  <button id="actualizar">Actualizar</button>
+  <p id="estado">Pega el Program ID y conecta tu wallet.</p>
+</section>
+<section>
+  <h2 id="nombreTienda">Productos</h2>
+  <table><thead><tr><th>Producto</th><th>Precio (SOL)</th><th>Stock</th><th>Cantidad</th><th></th></tr></thead><tbody id="lista"></tbody></table>
+</section>
+<section>
+  <h2>Administración</h2>
+  <button id="crear">Crear mi tienda</button><br>
+  <input id="pNombre" placeholder="Producto" maxlength="32">
+  <input id="pPrecio" type="number" step="0.0001" min="0" placeholder="Precio SOL">
+  <input id="pStock" type="number" min="0" placeholder="Existencias">
+  <button id="registrar">Registrar producto</button><br>
+  <input id="cajero" placeholder="Wallet del cajero" size="46">
+  <button id="agregar">Agregar cajero</button>
+</section>
+
+<script src="https://unpkg.com/@solana/web3.js@1.95.3/lib/index.iife.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const w = solanaWeb3;
+const conexion = new w.Connection(w.clusterApiUrl("devnet"), "confirmed");
+const enc = new TextEncoder(), dec = new TextDecoder();
+let wallet;
+
+const unir = (...p) => Uint8Array.from(p.flatMap(x => Array.from(x)));
+const u64 = n => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(n), true); return b; };
+const texto = t => { const s = enc.encode(t); const l = new Uint8Array(4); new DataView(l.buffer).setUint32(0, s.length, true); return unir(l, s); };
+const disc = async n => new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("global:" + n))).slice(0, 8);
+const programa = () => new w.PublicKey($("programa").value.trim());
+const pda = (...s) => w.PublicKey.findProgramAddressSync(s, programa())[0];
+const dueno = () => $("dueno").value.trim() ? new w.PublicKey($("dueno").value.trim()) : wallet.publicKey;
+const tiendaPda = d => pda(enc.encode("tienda"), d.toBytes());
+const hijo = (tipo, tienda, n) => pda(enc.encode(tipo), tienda.toBytes(), u64(n));
+const entero = v => { if (!/^\d+$/.test(v)) throw new Error("Escribe un número entero"); return BigInt(v); };
+
+// Lector de datos de una cuenta (salta los 8 bytes de identificador)
+function lector(d) {
+  const v = new DataView(d.buffer, d.byteOffset, d.byteLength); let i = 8;
+  return {
+    llave: () => new w.PublicKey(d.slice(i, i += 32)),
+    num: () => { const n = v.getBigUint64(i, true); i += 8; return n; },
+    texto: () => { const l = v.getUint32(i, true); i += 4; return dec.decode(d.slice(i, i += l)); }
+  };
+}
+
+async function leerTienda() {
+  const direccion = tiendaPda(dueno());
+  const info = await conexion.getAccountInfo(direccion);
+  if (!info) return null;
+  const r = lector(info.data);
+  return { direccion, admin: r.llave(), nombre: r.texto(), productos: r.num(), ventas: r.num() };
+}
+
+async function enviar(nombre, datos, cuentas) {
+  const llaves = cuentas.map(([pubkey, isWritable, isSigner = false]) => ({ pubkey, isWritable, isSigner }));
+  const ix = new w.TransactionInstruction({ programId: programa(), keys: llaves, data: unir(await disc(nombre), ...datos) });
+  const bloque = await conexion.getLatestBlockhash();
+  const tx = new w.Transaction({ feePayer: wallet.publicKey, ...bloque }).add(ix);
+  $("estado").textContent = "Firma la transacción en tu wallet...";
+  const { signature } = await wallet.signAndSendTransaction(tx);
+  const res = await conexion.confirmTransaction({ signature, ...bloque });
+  if (res.value.err) throw new Error(JSON.stringify(res.value.err));
+  return signature;
+}
+
+async function mostrar() {
+  const t = await leerTienda();
+  $("lista").replaceChildren();
+  $("nombreTienda").textContent = t ? t.nombre : "Productos";
+  if (!t) { $("estado").textContent = "Esta wallet no tiene tienda todavía."; return; }
+  const dirs = Array.from({ length: Number(t.productos) }, (_, i) => hijo("producto", t.direccion, i));
+  for (let i = 0; i < dirs.length; i += 100) {
+    const infos = await conexion.getMultipleAccountsInfo(dirs.slice(i, i + 100));
+    infos.forEach((info, j) => {
+      if (!info) return;
+      const r = lector(info.data); r.llave(); r.num();
+      const nombre = r.texto(), precio = r.num(), stock = r.num();
+      const fila = $("lista").insertRow();
+      [nombre, Number(precio) / 1e9, stock].forEach(x => fila.insertCell().textContent = x);
+      const cant = document.createElement("input"); cant.type = "number"; cant.min = 1; cant.value = 1;
+      fila.insertCell().append(cant);
+      const celda = fila.insertCell(), producto = dirs[i + j];
+      const boton = (rotulo, fn) => { const b = document.createElement("button"); b.textContent = rotulo; b.onclick = () => accion(fn, b); celda.append(b, " "); };
+      boton("Vender", async () => {
+        const actual = await leerTienda();
+        return enviar("registrar_venta", [u64(entero(cant.value))], [
+          [actual.direccion, true], [producto, true], [hijo("venta", actual.direccion, actual.ventas), true],
+          [wallet.publicKey, true, true], [w.SystemProgram.programId, false]]);
+      });
+      boton("Reabastecer", () => enviar("reabastecer", [u64(entero(cant.value))],
+        [[t.direccion, false], [producto, true], [wallet.publicKey, false, true]]));
+    });
+  }
+}
+
+// Ejecuta una operación, muestra el resultado y refresca la lista
+async function accion(fn, boton) {
+  if (boton) boton.disabled = true;
+  try {
+    if (!wallet) throw new Error("Primero conecta tu wallet");
+    const firma = await fn();
+    await mostrar();
+    if (firma) $("estado").textContent = "Listo. Transacción: " + firma;
+  } catch (e) {
+    $("estado").textContent = "Error: " + e.message + (e.logs ? "\n" + e.logs.join("\n") : "");
+  } finally { if (boton) boton.disabled = false; }
+}
+const alPulsar = (id, fn) => $(id).onclick = () => accion(fn, $(id));
+
+$("conectar").onclick = async () => {
+  try {
+    const p = window.phantom?.solana;
+    if (!p) throw new Error("No se encontró Phantom");
+    await p.connect(); wallet = p;
+    try { localStorage.setItem("programa", $("programa").value); } catch {}
+    $("estado").textContent = "Conectado: " + p.publicKey.toBase58();
+    if ($("programa").value) await accion(async () => {});
+  } catch (e) { $("estado").textContent = "Error: " + e.message; }
+};
+try { $("programa").value = localStorage.getItem("programa") || ""; } catch {}
+alPulsar("actualizar", async () => {});
+alPulsar("crear", () => enviar("crear_tienda", [texto("Tacos La Inge")],
+  [[tiendaPda(wallet.publicKey), true], [wallet.publicKey, true, true], [w.SystemProgram.programId, false]]));
+alPulsar("registrar", async () => {
+  const t = await leerTienda();
+  if (!t) throw new Error("Primero crea la tienda");
+  const precio = Math.round(Number($("pPrecio").value) * 1e9);
+  return enviar("registrar_producto", [texto($("pNombre").value.trim()), u64(precio), u64(entero($("pStock").value))],
+    [[t.direccion, true], [hijo("producto", t.direccion, t.productos), true], [wallet.publicKey, true, true], [w.SystemProgram.programId, false]]);
+});
+alPulsar("agregar", () => enviar("agregar_cajero", [new w.PublicKey($("cajero").value.trim()).toBytes()],
+  [[tiendaPda(wallet.publicKey), true], [wallet.publicKey, false, true]]));
+</script>
+</body>
+</html>
